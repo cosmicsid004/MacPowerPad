@@ -7,6 +7,7 @@ final class Engine {
     let sensitivity: Float = 1.6
     let rotationThreshold: Float = 0.55 // ~32 degrees two-finger twist
     let wheelHoldDuration: Double = 0.55 // hold duration to open Action Wheel
+    let edgeHoldDuration: Double = 0.28  // hold duration before edge slide changes volume/brightness
 
     private let lock = NSLock()
     private var _scribble = false
@@ -117,8 +118,15 @@ final class Engine {
     private enum Edge { case left, right }
     private var edge: Edge?
     private var edgeID: Int32 = -1
+    private var edgeCandidateID: Int32 = -1
+    private var edgeCandidateSide: Edge?
+    private var edgeStartTime: Double = 0
+    private var edgeStartX: Float = 0
+    private var edgeStartY: Float = 0
+    private var edgeMovedEarly = false
     private var lastY: Float = 0
     private var level: Float = 0
+    private var lastHapticLevel: Float = 0
 
     private var pressID: Int32 = -1
     private var pressStartTime: Double = 0
@@ -256,7 +264,7 @@ final class Engine {
             pressMovedEarly = false
         }
 
-        handleEdges(touches)
+        handleEdges(touches, time: time)
     }
 
     private func handleScribble(_ touches: [TouchPoint]) {
@@ -341,30 +349,73 @@ final class Engine {
     }
 
     private func endEdge() {
-        edge = nil; edgeID = -1; setSwallow(false)
+        edge = nil
+        edgeID = -1
+        edgeCandidateID = -1
+        edgeCandidateSide = nil
+        edgeMovedEarly = false
+        setSwallow(false)
     }
 
-    private func handleEdges(_ touches: [TouchPoint]) {
+    private func showEdgeHUD() {
+        if edge == .right {
+            let sym = level <= 0 ? "speaker.slash.fill" : (level < 0.34 ? "speaker.wave.1.fill" : (level < 0.67 ? "speaker.wave.2.fill" : "speaker.wave.3.fill"))
+            HUD.shared.show("Volume", symbol: sym, progress: level)
+        } else {
+            let sym = level < 0.45 ? "sun.min.fill" : "sun.max.fill"
+            HUD.shared.show("Brightness", symbol: sym, progress: level)
+        }
+    }
+
+    private func handleEdges(_ touches: [TouchPoint], time: Double) {
         if edge == nil {
-            if touches.count == 1, let t = touches.first {
-                if t.x > 1 - edgeZone { edge = .right; level = SystemControl.getVolume() }
-                else if t.x < edgeZone { edge = .left; level = SystemControl.getBrightness() }
-                if edge != nil { edgeID = t.id; lastY = t.y; setSwallow(true) }
+            guard touches.count == 1, let t = touches.first else {
+                endEdge()
+                return
+            }
+            let side: Edge? = t.x > 1 - edgeZone ? .right : (t.x < edgeZone ? .left : nil)
+            if edgeCandidateID != t.id {
+                if let side {
+                    edgeCandidateID = t.id
+                    edgeCandidateSide = side
+                    edgeStartTime = time
+                    edgeStartX = t.x
+                    edgeStartY = t.y
+                    edgeMovedEarly = false
+                }
+                return
+            }
+            if side != edgeCandidateSide || hypot(t.x - edgeStartX, t.y - edgeStartY) > 0.035 {
+                edgeMovedEarly = true
+                return
+            }
+            if !edgeMovedEarly && (time - edgeStartTime) >= edgeHoldDuration, let side = edgeCandidateSide {
+                edge = side
+                edgeID = t.id
+                lastY = t.y
+                level = (side == .right) ? SystemControl.getVolume() : SystemControl.getBrightness()
+                lastHapticLevel = level
+                setSwallow(true)
+                Feedback.pulse(.generic)
+                showEdgeHUD()
             }
             return
         }
         guard touches.count == 1, let t = touches.first, t.id == edgeID else { endEdge(); return }
         let dy = t.y - lastY
         lastY = t.y
-        level = max(0, min(1, level + dy * sensitivity))
+        let newLevel = max(0, min(1, level + dy * sensitivity))
+        let hitBoundary = (newLevel == 0 || newLevel == 1) && newLevel != level
+        level = newLevel
+        if hitBoundary || abs(level - lastHapticLevel) >= 0.06 {
+            lastHapticLevel = level
+            Feedback.pulse(.levelChange)
+        }
         if edge == .right {
             SystemControl.setVolume(level)
-            let sym = level <= 0 ? "speaker.slash.fill" : (level < 0.34 ? "speaker.wave.1.fill" : (level < 0.67 ? "speaker.wave.2.fill" : "speaker.wave.3.fill"))
-            HUD.shared.show("Volume", symbol: sym, progress: level)
         } else {
             SystemControl.setBrightness(level)
-            let sym = level < 0.45 ? "sun.min.fill" : "sun.max.fill"
-            HUD.shared.show("Brightness", symbol: sym, progress: level)
         }
+        showEdgeHUD()
     }
 }
